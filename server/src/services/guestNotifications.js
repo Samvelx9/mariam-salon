@@ -134,7 +134,7 @@ function langFromTelegram(code) {
 
 // Guest links and the calendar file only make sense where Telegram can reach
 // this server and the site has a public address — the deployed backend.
-function siteUrl() {
+export function siteUrl() {
   return (process.env.PUBLIC_URL ?? '').replace(/\/$/, '');
 }
 

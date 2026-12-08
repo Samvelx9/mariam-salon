@@ -7,6 +7,7 @@ import AdminLayout from './components/AdminLayout.jsx';
 import DashboardScreen from './components/DashboardScreen.jsx';
 import BookingsScreen from './components/BookingsScreen.jsx';
 import ClientsScreen from './components/ClientsScreen.jsx';
+import ReturnVisitsScreen from './components/ReturnVisitsScreen.jsx';
 import ServicesScreen from './components/ServicesScreen.jsx';
 import AvailabilityScreen from './components/AvailabilityScreen.jsx';
 import ProfileScreen from './components/ProfileScreen.jsx';
@@ -16,6 +17,7 @@ const SCREENS = {
   dashboard: DashboardScreen,
   bookings: BookingsScreen,
   clients: ClientsScreen,
+  comeback: ReturnVisitsScreen,
   categories: CategoriesScreen,
   services: ServicesScreen,
   availability: AvailabilityScreen,

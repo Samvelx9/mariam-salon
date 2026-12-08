@@ -97,6 +97,12 @@ export const api = {
   searchClients: (q) => request(`/admin/clients?${new URLSearchParams({ q })}`),
   // Everyone who has booked, with what their bookings say about them.
   getClientBase: () => request('/admin/client-base'),
+  // The "Come back" screen: its settings and every client due back.
+  getReturnVisits: () => request('/admin/return-visits'),
+  updateReturnSettings: (fields) =>
+    request('/admin/return-visits/settings', { method: 'PATCH', body: JSON.stringify(fields) }),
+  setContacted: (visitId, contacted) =>
+    request(`/admin/return-visits/${visitId}/contacted`, { method: 'PUT', body: JSON.stringify({ contacted }) }),
   // Mariam's own booking — no cutoff or opening-hours check, see the endpoint.
   createBooking: (payload) =>
     request('/admin/bookings', { method: 'POST', body: JSON.stringify(payload) }),

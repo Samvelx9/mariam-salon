@@ -24,6 +24,7 @@ import {
 import { notifyGuest } from '../services/guestNotifications.js';
 import { RECENT_BOOKINGS_SQL } from '../lib/popularity.js';
 import { BOOKING_WINDOW_CHOICES, MIN_NOTICE_CHOICES, getBookingRules } from '../services/availability.js';
+import { RETURN_AFTER_CHOICES, getReturnSettings, listDueClients, markContacted } from '../services/returnReminders.js';
 
 export const adminRouter = Router();
 
@@ -794,6 +795,56 @@ adminRouter.get(
 
     const { rows } = await pool.query(bookingsQuery({ where, extraFields: ADMIN_FIELDS }), params);
     res.json(rows);
+  })
+);
+
+// GET /api/admin/return-visits — the "Come back" screen: its settings and
+// every client due back — see services/returnReminders.js.
+adminRouter.get(
+  '/return-visits',
+  asyncHandler(async (_req, res) => {
+    res.json(await listDueClients());
+  })
+);
+
+// How long after a visit a client is due back, and whether the bot asks them
+// by itself. Each saves on its own, as soon as it's picked.
+adminRouter.patch(
+  '/return-visits/settings',
+  asyncHandler(async (req, res) => {
+    const sets = [];
+    const values = [];
+    if (req.body?.returnAfterDays !== undefined) {
+      const days = Number(req.body.returnAfterDays);
+      if (!RETURN_AFTER_CHOICES.includes(days)) return res.status(400).json({ error: 'invalid_return_after' });
+      values.push(days);
+      sets.push(`return_after_days = $${values.length}`);
+    }
+    if (req.body?.telegramOn !== undefined) {
+      if (typeof req.body.telegramOn !== 'boolean') return res.status(400).json({ error: 'invalid_telegram_on' });
+      values.push(req.body.telegramOn);
+      sets.push(`return_telegram_on = $${values.length}`);
+    }
+    if (sets.length > 0) {
+      await pool.query(`UPDATE salon_profile SET ${sets.join(', ')} WHERE id = 1`, values);
+    }
+    res.json(await getReturnSettings());
+  })
+);
+
+// Mariam reached a client herself: { contacted: true }, or false to undo.
+// :visitId is the client's last visit, as the list gives it.
+adminRouter.put(
+  '/return-visits/:visitId/contacted',
+  asyncHandler(async (req, res) => {
+    const visitId = Number(req.params.visitId);
+    if (!Number.isInteger(visitId) || typeof req.body?.contacted !== 'boolean') {
+      return res.status(400).json({ error: 'invalid_request' });
+    }
+    if (!(await markContacted(visitId, req.body.contacted))) {
+      return res.status(409).json({ error: 'not_changed' });
+    }
+    res.json({ ok: true });
   })
 );
 

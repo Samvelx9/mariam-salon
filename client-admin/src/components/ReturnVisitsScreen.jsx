@@ -1,0 +1,246 @@
+import { useEffect, useState } from 'react';
+import { api } from '../api.js';
+import { pluralize } from '../i18n.js';
+import { splitYerevanDateTime } from 'salon-shared/time';
+
+// Clients due back (GET /admin/return-visits — see
+// server/src/services/returnReminders.js): their last visit was longer ago
+// than the setting at the top and they haven't booked since. Those with
+// Telegram reminders are messaged by the bot; everyone else is listed with
+// their contacts for Mariam to reach herself, then mark as contacted.
+
+// The same list the server accepts (RETURN_AFTER_CHOICES).
+const AFTER_CHOICES = [14, 21, 30, 45, 60, 90];
+
+function pad(n) {
+  return String(n).padStart(2, '0');
+}
+function shortDate(iso) {
+  const { dateObj } = splitYerevanDateTime(iso);
+  return `${pad(dateObj.getDate())}.${pad(dateObj.getMonth() + 1)}.${dateObj.getFullYear()}`;
+}
+const daysSince = (iso) => Math.floor((Date.now() - Date.parse(iso)) / 86_400_000);
+
+// Guests type their phone however they like; WhatsApp and Viber need it in
+// international form. Armenian numbers are written "077 123456" (leading 0)
+// or "77 123456" — both become 374…
+function internationalDigits(phone) {
+  const digits = phone.replace(/\D/g, '');
+  if (phone.trim().startsWith('+')) return digits;
+  if (digits.startsWith('00')) return digits.slice(2);
+  if (digits.length === 9 && digits.startsWith('0')) return `374${digits.slice(1)}`;
+  if (digits.length === 8) return `374${digits}`;
+  return digits;
+}
+
+export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [busyId, setBusyId] = useState(null);
+
+  const load = () =>
+    api
+      .getReturnVisits()
+      .then((d) => {
+        setData(d);
+        setError(false);
+      })
+      .catch((err) => {
+        if (!onAuthError(err)) setError(true);
+      });
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function saveSettings(fields) {
+    setSaving(true);
+    setSaved(false);
+    try {
+      await api.updateReturnSettings(fields);
+      // The interval changes who's due, so the list is read again.
+      await load();
+      setSaved(true);
+    } catch (err) {
+      if (!onAuthError(err)) setError(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function setContacted(client, contacted) {
+    setBusyId(client.visit_id);
+    try {
+      await api.setContacted(client.visit_id, contacted);
+    } catch (err) {
+      if (onAuthError(err)) return;
+      // A 409 means someone (or the bot) got there first: the reload shows it.
+    } finally {
+      await load();
+      setBusyId(null);
+    }
+  }
+
+  const muted = { margin: 0, fontSize: 13, color: 'var(--muted)' };
+
+  if (!data) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <h2 style={{ fontSize: 22, fontWeight: 500 }}>{T.comeBackTitle}</h2>
+        {error ? <p role="alert" style={{ ...muted, color: 'var(--terracotta)' }}>{T.genericError}</p> : <p style={muted}>{T.loading}</p>}
+      </div>
+    );
+  }
+
+  const toContact = data.clients.filter((c) => !c.reminded_at);
+  const contacted = data.clients.filter((c) => c.reminded_via === 'manual');
+  const viaTelegram = data.clients.filter((c) => c.reminded_via === 'telegram');
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <h2 style={{ fontSize: 22, fontWeight: 500 }}>{T.comeBackTitle}</h2>
+        <p style={muted}>{T.comeBackIntro(data.returnAfterDays)}</p>
+      </div>
+
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <h3 style={{ fontSize: 16, fontWeight: 600 }}>{T.comeBackSettings}</h3>
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', alignItems: 'center', gap: '10px 12px', fontSize: 14, maxWidth: 560 }}>
+            <label htmlFor="return-after">{T.comeBackAfterLabel}</label>
+            <select
+              id="return-after"
+              className="field-input"
+              value={data.returnAfterDays}
+              disabled={saving}
+              onChange={(e) => saveSettings({ returnAfterDays: Number(e.target.value) })}
+            >
+              {AFTER_CHOICES.map((d) => (
+                <option key={d} value={d}>{T.comeBackAfterChoice(d)}</option>
+              ))}
+            </select>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
+            <input
+              type="checkbox"
+              checked={data.telegramOn}
+              disabled={saving}
+              onChange={(e) => saveSettings({ telegramOn: e.target.checked })}
+            />
+            {T.comeBackTelegramLabel}
+          </label>
+          {saved && <span role="status" style={{ fontSize: 13, color: 'var(--sage)' }}>{T.profileSaved}</span>}
+          <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.5, color: 'var(--muted)' }}>
+            {data.telegramAvailable ? T.comeBackTelegramHint : T.comeBackTelegramUnavailable}
+          </p>
+        </div>
+      </section>
+
+      {error && <p role="alert" style={{ ...muted, color: 'var(--terracotta)' }}>{T.genericError}</p>}
+
+      <ClientList
+        title={T.comeBackToContact}
+        empty={T.comeBackToContactNone}
+        clients={toContact}
+        T={T}
+        lang={lang}
+        action={(c) => (
+          <button className="btn-primary" style={{ padding: '6px 14px', whiteSpace: 'nowrap' }} disabled={busyId === c.visit_id} onClick={() => setContacted(c, true)}>
+            {T.comeBackMarkContacted}
+          </button>
+        )}
+        onBookClient={onBookClient}
+      />
+
+      {contacted.length > 0 && (
+        <ClientList
+          title={T.comeBackContacted}
+          clients={contacted}
+          T={T}
+          lang={lang}
+          note={(c) => T.comeBackContactedOn(shortDate(c.reminded_at))}
+          action={(c) => (
+            <button className="btn-outline" style={{ padding: '6px 14px' }} disabled={busyId === c.visit_id} onClick={() => setContacted(c, false)}>
+              {T.comeBackUndo}
+            </button>
+          )}
+          onBookClient={onBookClient}
+        />
+      )}
+
+      {viaTelegram.length > 0 && (
+        <ClientList
+          title={T.comeBackRemindedTelegram}
+          clients={viaTelegram}
+          T={T}
+          lang={lang}
+          note={(c) => T.comeBackRemindedOn(shortDate(c.reminded_at))}
+          onBookClient={onBookClient}
+        />
+      )}
+    </div>
+  );
+}
+
+function ClientList({ title, empty, clients, T, lang, action, note, onBookClient }) {
+  return (
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <h3 style={{ fontSize: 16, fontWeight: 600 }}>
+        {title} <span style={{ fontWeight: 400, color: 'var(--muted)', fontSize: 14 }}>· {clients.length} {pluralize(clients.length, lang, 'clients')}</span>
+      </h3>
+      {clients.length === 0 ? (
+        <p className="card" style={{ margin: 0, fontSize: 13, color: 'var(--muted)' }}>{empty}</p>
+      ) : (
+        <ul style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: 0, padding: 0 }}>
+          {clients.map((c) => (
+            <ClientCard key={c.phone} c={c} T={T} lang={lang} action={action} note={note} onBookClient={onBookClient} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function ClientCard({ c, T, lang, action, note, onBookClient }) {
+  const others = c.names.filter((n) => n !== c.name);
+  const intl = internationalDigits(c.phone);
+  const small = { fontSize: 12.5, color: 'var(--muted)' };
+  const link = { fontSize: 13, fontWeight: 600, color: 'var(--sage)', textDecoration: 'none', whiteSpace: 'nowrap' };
+  const zones = c.zones.map((z) => z[`name_${lang}`] || z.name_ru).filter(Boolean);
+
+  return (
+    <li className="card" style={{ listStyle: 'none', display: 'flex', flexWrap: 'wrap', gap: '12px 20px', alignItems: 'flex-start', padding: 14 }}>
+      <div style={{ flex: '1 1 260px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <strong style={{ fontSize: 15, fontWeight: 600 }}>{c.name}</strong>
+        {others.length > 0 && <span style={small}>{T.alsoBookedAs} {others.join(', ')}</span>}
+        <span style={{ fontSize: 14, fontVariantNumeric: 'tabular-nums' }}>{c.phone}</span>
+        <span style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', marginTop: 2 }}>
+          <a style={link} href={`tel:${c.phone.replace(/[^\d+]/g, '')}`}>📞 {T.comeBackCall}</a>
+          <a style={link} href={`https://wa.me/${intl}`} target="_blank" rel="noreferrer">WhatsApp</a>
+          <a style={link} href={`viber://chat?number=%2B${intl}`}>Viber</a>
+          <a style={link} href={`https://t.me/+${intl}`} target="_blank" rel="noreferrer">Telegram</a>
+        </span>
+        {c.allergies && <span style={{ fontSize: 13, color: 'var(--status-off)', fontWeight: 600 }}>⚠ {c.allergies}</span>}
+      </div>
+      <div style={{ flex: '1 1 220px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13.5 }}>
+        <span>
+          {T.comeBackLastVisit}: <strong style={{ fontWeight: 600 }}>{shortDate(c.last_visit)}</strong>{' '}
+          <span style={small}>({T.comeBackDaysAgo(daysSince(c.last_visit))})</span>
+        </span>
+        {zones.length > 0 && <span style={small}>{T.comeBackLastZones} {zones.join(', ')}</span>}
+        <span style={small}>{T.comeBackVisits(c.visits)}</span>
+        {note && <span style={small}>{note(c)}</span>}
+        {!c.reminded_at && c.telegram && <span style={small}>{T.comeBackTelegramNote}</span>}
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        {action?.(c)}
+        <button className="btn-outline" style={{ padding: '6px 14px' }} onClick={() => onBookClient(c)}>
+          {T.bookClientBtn}
+        </button>
+      </div>
+    </li>
+  );
+}

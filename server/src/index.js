@@ -8,6 +8,7 @@ import { telegramRouter } from './routes/telegram.js';
 import { registerWebhook, telegramConfig } from './services/telegram.js';
 import { startCompletionPrompts } from './services/completionPrompts.js';
 import { startGuestReminders } from './services/guestNotifications.js';
+import { startReturnReminders } from './services/returnReminders.js';
 
 const app = express();
 app.use(cors());
@@ -45,5 +46,6 @@ app.listen(port, () => {
     registerWebhook(publicUrl);
     startCompletionPrompts();
     startGuestReminders();
+    startReturnReminders();
   }
 });
