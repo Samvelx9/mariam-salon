@@ -123,34 +123,52 @@ export function readMessages(input) {
   return { value: out };
 }
 
-// Every client due back, one row per phone: their reference booking, whether
-// they ever came, the Telegram chat they linked most recently (if any) and
-// whether they've been asked back yet. $1 is return_after_days.
+// The same phone is written many ways: Mariam types "77610321", a guest
+// "077 610321" or "+374 77 610321", and some carry invisible direction marks
+// pasted from a contact card. This SQL expression reduces any of them to one
+// key, international digits only, so one client is one client here.
+// Armenian numbers without the country code (8 digits, or 9 with a leading 0)
+// get 374 in front; a leading 00 is dropped.
+function phoneKey(column) {
+  const d = `regexp_replace(${column}, '[^0-9]', '', 'g')`;
+  return `(CASE
+    WHEN ${d} LIKE '00%' THEN substr(${d}, 3)
+    WHEN length(${d}) = 9 AND ${d} LIKE '0%' THEN '374' || substr(${d}, 2)
+    WHEN length(${d}) = 8 THEN '374' || ${d}
+    ELSE ${d} END)`;
+}
+
+// Every client due back, one row per client: their reference booking (and
+// the phone as written on it), whether they ever came, the Telegram chat
+// they linked most recently (if any) and whether they've been asked back
+// yet. $1 is return_after_days.
 const DUE_CLIENTS = `
-  WITH ref AS (
-    SELECT DISTINCT ON (b.customer_phone)
-           b.id AS visit_id, b.customer_phone AS phone, b.start_time AS last_visit,
+  WITH keyed AS (
+    SELECT b.*, ${phoneKey('b.customer_phone')} AS phone_key FROM bookings b
+  ), ref AS (
+    SELECT DISTINCT ON (b.phone_key)
+           b.id AS visit_id, b.phone_key, b.customer_phone AS phone, b.start_time AS last_visit,
            b.status = 'completed' AS came, b.status::text AS ref_status,
            b.return_reminded_at, b.return_reminded_via
-      FROM bookings b
+      FROM keyed b
      WHERE b.status = 'completed'
         OR (b.status IN ('cancelled', 'no_show')
-            AND NOT EXISTS (SELECT 1 FROM bookings v WHERE v.customer_phone = b.customer_phone AND v.status = 'completed'))
-     ORDER BY b.customer_phone, b.start_time DESC, b.id DESC
+            AND NOT EXISTS (SELECT 1 FROM keyed v WHERE v.phone_key = b.phone_key AND v.status = 'completed'))
+     ORDER BY b.phone_key, b.start_time DESC, b.id DESC
   ), chat AS (
-    SELECT DISTINCT ON (customer_phone)
-           customer_phone AS phone, guest_chat_id AS chat_id, guest_lang
-      FROM bookings
+    SELECT DISTINCT ON (phone_key)
+           phone_key, guest_chat_id AS chat_id, guest_lang
+      FROM keyed
      WHERE guest_chat_id IS NOT NULL
-     ORDER BY customer_phone, guest_linked_at DESC NULLS LAST, id DESC
+     ORDER BY phone_key, guest_linked_at DESC NULLS LAST, id DESC
   )
   SELECT r.*, c.chat_id, c.guest_lang
     FROM ref r
-    LEFT JOIN chat c USING (phone)
+    LEFT JOIN chat c USING (phone_key)
    WHERE r.last_visit <= now() - make_interval(days => $1::int)
      AND NOT EXISTS (
-       SELECT 1 FROM bookings b
-        WHERE b.customer_phone = r.phone
+       SELECT 1 FROM keyed b
+        WHERE b.phone_key = r.phone_key
           AND b.status = 'confirmed'
           AND b.end_time > now()
      )`;
@@ -185,7 +203,7 @@ export async function listDueClients() {
                 array_agg(DISTINCT customer_name) AS names,
                 (array_agg(allergies ORDER BY start_time DESC, id DESC) FILTER (WHERE allergies IS NOT NULL))[1] AS allergies,
                 COUNT(*) FILTER (WHERE status = 'completed')::int AS visits
-           FROM bookings WHERE customer_phone = d.phone
+           FROM bookings WHERE ${phoneKey('customer_phone')} = d.phone_key
        ) n ON true
        LEFT JOIN LATERAL (
          SELECT json_agg(json_build_object('service_id', s.id, 'name_en', s.name_en, 'name_ru', s.name_ru,
@@ -199,7 +217,7 @@ export async function listDueClients() {
   // How many clients the bot could write to at all, so an empty "reminded in
   // Telegram" section reads as "nobody due yet", not as broken.
   const { rows: tg } = await pool.query(
-    'SELECT COUNT(DISTINCT customer_phone)::int AS n FROM bookings WHERE guest_chat_id IS NOT NULL'
+    `SELECT COUNT(DISTINCT ${phoneKey('customer_phone')})::int AS n FROM bookings WHERE guest_chat_id IS NOT NULL`
   );
   return {
     ...settings,
@@ -266,7 +284,8 @@ async function claimDue(returnAfterDays) {
 async function sendOne(visitId, messages) {
   const { rows } = await pool.query(
     `SELECT v.id, v.start_time, v.status = 'completed' AS came,
-            (SELECT customer_name FROM bookings WHERE customer_phone = v.customer_phone
+            (SELECT customer_name FROM bookings
+              WHERE ${phoneKey('customer_phone')} = ${phoneKey('v.customer_phone')}
               ORDER BY start_time DESC, id DESC LIMIT 1) AS name,
             c.guest_chat_id AS chat_id, c.guest_lang,
             (SELECT json_agg(json_build_object('en', s.name_en, 'ru', s.name_ru, 'hy', s.name_hy) ORDER BY i.id)
@@ -274,7 +293,7 @@ async function sendOne(visitId, messages) {
        FROM bookings v
        LEFT JOIN LATERAL (
          SELECT guest_chat_id, guest_lang FROM bookings
-          WHERE customer_phone = v.customer_phone AND guest_chat_id IS NOT NULL
+          WHERE ${phoneKey('customer_phone')} = ${phoneKey('v.customer_phone')} AND guest_chat_id IS NOT NULL
           ORDER BY guest_linked_at DESC NULLS LAST, id DESC LIMIT 1
        ) c ON true
       WHERE v.id = $1`,
