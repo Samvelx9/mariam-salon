@@ -3,10 +3,16 @@ import { nowInYerevan } from '../lib/time.js';
 import { callTelegramDetailed } from './telegram.js';
 import { GUEST_LANGS, guestTelegramEnabled, siteUrl } from './guestNotifications.js';
 
-// Asking clients back once it's been a while since their last visit.
+// Asking clients back once it's been a while.
 //
-// A client is a phone number (there is no clients table). They're due to come
-// back when their last completed visit was at least `return_after_days` ago
+// A client is a phone number (there is no clients table). Each client has one
+// "reference" booking the rest hangs on:
+//
+// - their last completed visit, if they ever came; or
+// - their latest booking, if they never did and it ended cancelled or as a
+//   no-show ("never came").
+//
+// They're due back when that booking was at least `return_after_days` ago
 // (salon_profile, set on the admin's "Come back" screen) and nothing has been
 // booked since. Then either:
 //
@@ -15,29 +21,119 @@ import { GUEST_LANGS, guestTelegramEnabled, siteUrl } from './guestNotifications
 // - they didn't, and they're listed on the "Come back" screen with their
 //   contacts so Mariam can reach them herself and mark them contacted.
 //
-// Either way the mark goes on that last visit (`return_reminded_at` / `_via`),
-// so each visit asks a client back once, and their next visit starts afresh.
+// Either way the mark goes on the reference booking (`return_reminded_at` /
+// `_via`), so each one asks a client back once, and a new one starts afresh.
+//
+// The message is Mariam's to word (salon_profile.return_messages), one text
+// for clients who came and one for those who never did, in each language.
 
 export const RETURN_AFTER_CHOICES = [14, 21, 30, 45, 60, 90];
-const DEFAULT_SETTINGS = { returnAfterDays: 30, telegramOn: true };
+export const MESSAGE_KINDS = ['visited', 'never'];
+export const MESSAGE_MAX_LENGTH = 1000;
 
-export async function getReturnSettings() {
-  const { rows } = await pool.query('SELECT return_after_days, return_telegram_on FROM salon_profile WHERE id = 1');
-  if (!rows[0]) return DEFAULT_SETTINGS;
-  return { returnAfterDays: rows[0].return_after_days, telegramOn: rows[0].return_telegram_on };
+// The wording Mariam starts from. {name}, {date}, {services} and {link} are
+// filled in per client — see renderMessage.
+export const DEFAULT_MESSAGES = {
+  visited: {
+    ru: 'Здравствуйте, {name}! 🌸 Ваш последний визит в Студию Мариам был {date} — пора записаться снова?\n\nВ прошлый раз: {services}\n\nВыберите удобное время: {link}',
+    hy: 'Բարև {name}։ 🌸 Մարիամի ստուդիայում ձեր վերջին այցը եղել է {date}-ին․ ժամանակն է գրանցվել հաջորդի՞ն։\n\nՆախորդ անգամ՝ {services}\n\nԸնտրեք ձեզ հարմար ժամը՝ {link}',
+    en: "Hi, {name}! 🌸 Your last visit to Mariam's Studio was on {date} — time to book the next one?\n\nLast time: {services}\n\nPick a time that suits you: {link}",
+  },
+  never: {
+    ru: 'Здравствуйте, {name}! 🌸 Мы будем рады видеть вас в Студии Мариам. Хотите записаться на удобное время?\n\nЗаписаться: {link}',
+    hy: 'Բարև {name}։ 🌸 Ուրախ կլինենք ձեզ տեսնել Մարիամի ստուդիայում։ Կցանկանա՞ք գրանցվել ձեզ հարմար ժամի։\n\nԳրանցվել՝ {link}',
+    en: "Hi, {name}! 🌸 We'd love to see you at Mariam's Studio. Would you like to book a time that suits you?\n\nBook: {link}",
+  },
+};
+
+const BOOK_BUTTON = { ru: '📅 Записаться', hy: '📅 Գրանցվել', en: '📅 Book a visit' };
+
+const MONTHS = {
+  en: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+  ru: ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'],
+  hy: ['հունվարի', 'փետրվարի', 'մարտի', 'ապրիլի', 'մայիսի', 'հունիսի', 'հուլիսի', 'օգոստոսի', 'սեպտեմբերի', 'հոկտեմբերի', 'նոյեմբերի', 'դեկտեմբերի'],
+};
+
+// Armenia keeps UTC+4 all year — see lib/time.js.
+function localDate(instant, lang) {
+  const local = new Date(new Date(instant).getTime() + 4 * 60 * 60 * 1000);
+  const day = local.getUTCDate();
+  const month = MONTHS[lang][local.getUTCMonth()];
+  return lang === 'hy' ? `${month} ${day}` : `${day} ${month}`;
 }
 
-// Every client due back, one row per phone: their last completed visit, the
-// Telegram chat they linked most recently (if any) and whether they've been
-// asked back for that visit yet. $1 is return_after_days.
+// Fills the placeholders in. A line whose placeholder has nothing to show (a
+// visit with no zones on record) is left out rather than sent half empty.
+// The admin screen's preview does the same (ReturnVisitsScreen.jsx).
+export function renderMessage(template, values) {
+  return template
+    .split('\n')
+    .filter((line) => !/\{(\w+)\}/.test(line) || [...line.matchAll(/\{(\w+)\}/g)].every(([, k]) => !(k in values) || values[k]))
+    .map((line) => line.replace(/\{(\w+)\}/g, (m, k) => (k in values ? values[k] : m)))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// Mariam's texts over the defaults: anything she left blank is the default.
+function mergeMessages(stored) {
+  const out = {};
+  for (const kind of MESSAGE_KINDS) {
+    out[kind] = {};
+    for (const lang of GUEST_LANGS) {
+      const own = stored?.[kind]?.[lang];
+      out[kind][lang] = typeof own === 'string' && own.trim() ? own : DEFAULT_MESSAGES[kind][lang];
+    }
+  }
+  return out;
+}
+
+export async function getReturnSettings() {
+  const { rows } = await pool.query(
+    'SELECT return_after_days, return_telegram_on, return_messages FROM salon_profile WHERE id = 1'
+  );
+  const row = rows[0];
+  return {
+    returnAfterDays: row?.return_after_days ?? 30,
+    telegramOn: row?.return_telegram_on ?? true,
+    messages: mergeMessages(row?.return_messages),
+    defaultMessages: DEFAULT_MESSAGES,
+  };
+}
+
+// Checks Mariam's texts and keeps only what differs from the default, so a
+// better default later reaches every text she never changed. Returns the
+// object to store, or { error }.
+export function readMessages(input) {
+  if (!input || typeof input !== 'object') return { error: 'invalid_messages' };
+  const out = {};
+  for (const kind of MESSAGE_KINDS) {
+    for (const lang of GUEST_LANGS) {
+      const value = input[kind]?.[lang];
+      if (value === undefined || value === null) continue;
+      if (typeof value !== 'string') return { error: 'invalid_messages' };
+      const text = value.replace(/\r\n/g, '\n').trim();
+      if (text.length > MESSAGE_MAX_LENGTH) return { error: 'message_too_long' };
+      if (!text || text === DEFAULT_MESSAGES[kind][lang]) continue;
+      out[kind] = { ...out[kind], [lang]: text };
+    }
+  }
+  return { value: out };
+}
+
+// Every client due back, one row per phone: their reference booking, whether
+// they ever came, the Telegram chat they linked most recently (if any) and
+// whether they've been asked back yet. $1 is return_after_days.
 const DUE_CLIENTS = `
-  WITH last_visit AS (
-    SELECT DISTINCT ON (customer_phone)
-           id AS visit_id, customer_phone AS phone, start_time AS last_visit,
-           return_reminded_at, return_reminded_via
-      FROM bookings
-     WHERE status = 'completed'
-     ORDER BY customer_phone, start_time DESC, id DESC
+  WITH ref AS (
+    SELECT DISTINCT ON (b.customer_phone)
+           b.id AS visit_id, b.customer_phone AS phone, b.start_time AS last_visit,
+           b.status = 'completed' AS came, b.status::text AS ref_status,
+           b.return_reminded_at, b.return_reminded_via
+      FROM bookings b
+     WHERE b.status = 'completed'
+        OR NOT EXISTS (SELECT 1 FROM bookings v WHERE v.customer_phone = b.customer_phone AND v.status = 'completed')
+     ORDER BY b.customer_phone, b.start_time DESC, b.id DESC
   ), chat AS (
     SELECT DISTINCT ON (customer_phone)
            customer_phone AS phone, guest_chat_id AS chat_id, guest_lang
@@ -45,26 +141,28 @@ const DUE_CLIENTS = `
      WHERE guest_chat_id IS NOT NULL
      ORDER BY customer_phone, guest_linked_at DESC NULLS LAST, id DESC
   )
-  SELECT l.*, c.chat_id, c.guest_lang
-    FROM last_visit l
+  SELECT r.*, c.chat_id, c.guest_lang
+    FROM ref r
     LEFT JOIN chat c USING (phone)
-   WHERE l.last_visit <= now() - make_interval(days => $1::int)
+   WHERE (r.came OR r.ref_status IN ('cancelled', 'no_show'))
+     AND r.last_visit <= now() - make_interval(days => $1::int)
      AND NOT EXISTS (
        SELECT 1 FROM bookings b
-        WHERE b.customer_phone = l.phone
+        WHERE b.customer_phone = r.phone
           AND b.status = 'confirmed'
-          AND b.start_time > l.last_visit
+          AND (b.start_time > r.last_visit OR b.start_time > now())
      )`;
 
 // For the admin screen: everyone due back, with what Mariam needs to call or
 // write to them — every name they booked under, their phone, what they had
-// done last time — and whether and how they've been asked back.
+// done (or booked) last time — and whether and how they've been asked back.
 export async function listDueClients() {
   const settings = await getReturnSettings();
   const { rows } = await pool.query(
     `WITH due AS (${DUE_CLIENTS})
-     SELECT d.visit_id, d.phone, d.last_visit, d.return_reminded_at AS reminded_at,
-            d.return_reminded_via AS reminded_via, d.chat_id IS NOT NULL AS telegram,
+     SELECT d.visit_id, d.phone, d.last_visit, d.came, d.ref_status,
+            d.return_reminded_at AS reminded_at, d.return_reminded_via AS reminded_via,
+            d.chat_id IS NOT NULL AS telegram,
             n.name, n.names, n.allergies, n.visits, COALESCE(z.zones, '[]'::json) AS zones
        FROM due d
        JOIN LATERAL (
@@ -80,7 +178,7 @@ export async function listDueClients() {
            FROM booking_items i JOIN services s ON s.id = i.service_id
           WHERE i.booking_id = d.visit_id
        ) z ON true
-      ORDER BY d.last_visit DESC`,
+      ORDER BY d.came DESC, d.last_visit DESC`,
     [settings.returnAfterDays]
   );
   // How many clients the bot could write to at all, so an empty "reminded in
@@ -91,68 +189,36 @@ export async function listDueClients() {
   return { ...settings, telegramAvailable: guestTelegramEnabled(), telegramClients: tg[0].n, clients: rows };
 }
 
-// Mariam reached a client herself (or takes that back). Only a client's last
-// visit carries the mark, and one the bot already asked about is left alone.
+// Mariam reached a client herself (or takes that back). Only a client's
+// reference booking while they're due carries the mark, and one the bot
+// already asked about is left alone.
 export async function markContacted(visitId, contacted) {
+  const { returnAfterDays } = await getReturnSettings();
   const { rows } = await pool.query(
     contacted
       ? `UPDATE bookings SET return_reminded_at = now(), return_reminded_via = 'manual'
-          WHERE id = $1 AND status = 'completed' AND return_reminded_at IS NULL RETURNING id`
+          WHERE id = $2 AND return_reminded_at IS NULL
+            AND id IN (SELECT visit_id FROM (${DUE_CLIENTS}) d)
+          RETURNING id`
       : `UPDATE bookings SET return_reminded_at = NULL, return_reminded_via = NULL
-          WHERE id = $1 AND return_reminded_via = 'manual' RETURNING id`,
-    [visitId]
+          WHERE id = $2 AND return_reminded_via = 'manual' AND $1::int IS NOT NULL RETURNING id`,
+    [returnAfterDays, visitId]
   );
   return Boolean(rows[0]);
 }
 
 // ---------------------------------------------------------------------------
-// The Telegram message
+// Sending
 // ---------------------------------------------------------------------------
 
-const TEXT = {
-  en: {
-    body: (name, when) =>
-      `Hi${name ? `, ${name}` : ''}! 🌸 Your last visit to Mariam's Studio was on ${when} — time to book the next one?`,
-    last: 'Last time:',
-    book: (site) => `Pick a time that suits you: ${site}`,
-    bookBtn: '📅 Book a visit',
-    months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
-    date: (day, month) => `${day} ${month}`,
-  },
-  ru: {
-    body: (name, when) =>
-      `Здравствуйте${name ? `, ${name}` : ''}! 🌸 Ваш последний визит в Студию Мариам был ${when} — пора записаться снова?`,
-    last: 'В прошлый раз:',
-    book: (site) => `Выберите удобное время: ${site}`,
-    bookBtn: '📅 Записаться',
-    months: ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'],
-    date: (day, month) => `${day} ${month}`,
-  },
-  hy: {
-    body: (name, when) =>
-      `Բարև${name ? ` ${name}` : ''}։ 🌸 Մարիամի ստուդիայում ձեր վերջին այցը եղել է ${when}-ին․ ժամանակն է գրանցվել հաջորդի՞ն։`,
-    last: 'Նախորդ անգամ՝',
-    book: (site) => `Ընտրեք ձեզ հարմար ժամը՝ ${site}`,
-    bookBtn: '📅 Գրանցվել',
-    months: ['հունվարի', 'փետրվարի', 'մարտի', 'ապրիլի', 'մայիսի', 'հունիսի', 'հուլիսի', 'օգոստոսի', 'սեպտեմբերի', 'հոկտեմբերի', 'նոյեմբերի', 'դեկտեմբերի'],
-    date: (day, month) => `${month} ${day}`,
-  },
-};
-
-// Armenia keeps UTC+4 all year — see lib/time.js.
-function localDate(instant, T) {
-  const local = new Date(new Date(instant).getTime() + 4 * 60 * 60 * 1000);
-  return T.date(local.getUTCDate(), T.months[local.getUTCMonth()]);
-}
-
-// A message asking someone back is no reply to anything, so it only goes out
-// in the middle of the day.
+// A message asking someone back is no reply to anything, so the automatic
+// ones only go out in the middle of the day.
 function isSendingHours() {
   const hour = nowInYerevan().getUTCHours();
   return hour >= 11 && hour < 20;
 }
 
-// A client is only asked back by Telegram within two weeks of becoming due:
+// A client is only asked back automatically within two weeks of becoming due:
 // someone whose last visit was a year ago shouldn't get "time for the next
 // one?" the day this is switched on or the interval is shortened. Those, like
 // everyone without Telegram, are on Mariam's list instead.
@@ -176,9 +242,9 @@ async function claimDue(returnAfterDays) {
   return rows.map((r) => r.id);
 }
 
-async function sendOne(visitId) {
+async function sendOne(visitId, messages) {
   const { rows } = await pool.query(
-    `SELECT v.id, v.customer_phone AS phone, v.start_time,
+    `SELECT v.id, v.start_time, v.status = 'completed' AS came,
             (SELECT customer_name FROM bookings WHERE customer_phone = v.customer_phone
               ORDER BY start_time DESC, id DESC LIMIT 1) AS name,
             c.guest_chat_id AS chat_id, c.guest_lang,
@@ -197,21 +263,21 @@ async function sendOne(visitId) {
   if (!visit?.chat_id) return false;
 
   const lang = GUEST_LANGS.includes(visit.guest_lang) ? visit.guest_lang : 'ru';
-  const T = TEXT[lang];
   const site = siteUrl();
-  const zones = (visit.zones ?? []).map((z) => z[lang] || z.ru).filter(Boolean);
-  const firstName = String(visit.name ?? '').trim().split(/\s+/)[0];
-  const lines = [T.body(firstName, localDate(visit.start_time, T))];
-  if (zones.length) lines.push(`${T.last} ${zones.join(', ')}`);
-  lines.push(T.book(site));
+  const text = renderMessage(messages[visit.came ? 'visited' : 'never'][lang], {
+    name: String(visit.name ?? '').trim().split(/\s+/)[0],
+    date: localDate(visit.start_time, lang),
+    services: (visit.zones ?? []).map((z) => z[lang] || z.ru).filter(Boolean).join(', '),
+    link: site,
+  });
 
   const { ok, status } = await callTelegramDetailed('sendMessage', {
     chat_id: visit.chat_id,
-    text: lines.join('\n\n'),
+    text,
     disable_web_page_preview: true,
     // Sent by Mariam's button late in the evening: it arrives without a sound.
     ...(isSendingHours() ? {} : { disable_notification: true }),
-    reply_markup: { inline_keyboard: [[{ text: T.bookBtn, url: site }]] },
+    reply_markup: { inline_keyboard: [[{ text: BOOK_BUTTON[lang], url: site }]] },
   });
   if (!ok && status === 403) {
     // Blocked the bot: forget the chat, so they move to Mariam's list.
@@ -220,11 +286,13 @@ async function sendOne(visitId) {
   return ok;
 }
 
+const unmark = (id) =>
+  pool.query('UPDATE bookings SET return_reminded_at = NULL, return_reminded_via = NULL WHERE id = $1', [id]);
+
 // Mariam's "Remind in Telegram" button on one client: sent straight away,
 // whatever the time, the two-week window or the automatic setting. Only a
-// client's last visit that nobody has asked back about yet. Returns 'sent',
-// 'not_due' (already asked, or not that client's due visit), 'no_telegram' or
-// 'failed'.
+// client due back whom nobody has asked yet. Returns 'sent', 'not_due'
+// (already asked, or not due), 'no_telegram' or 'failed'.
 export async function remindNow(visitId) {
   if (!guestTelegramEnabled()) return 'no_telegram';
   const settings = await getReturnSettings();
@@ -235,24 +303,22 @@ export async function remindNow(visitId) {
       RETURNING id`,
     [settings.returnAfterDays, visitId]
   );
+  const stillDue = async () =>
+    (
+      await pool.query(`SELECT chat_id, return_reminded_at FROM (${DUE_CLIENTS}) d WHERE d.visit_id = $2`, [
+        settings.returnAfterDays,
+        visitId,
+      ])
+    ).rows[0];
+
   if (!rows[0]) {
-    const { rows: due } = await pool.query(
-      `SELECT chat_id FROM (${DUE_CLIENTS}) d WHERE d.visit_id = $2 AND d.return_reminded_at IS NULL`,
-      [settings.returnAfterDays, visitId]
-    );
-    return due[0] ? 'no_telegram' : 'not_due';
+    const due = await stillDue();
+    return due && !due.return_reminded_at ? 'no_telegram' : 'not_due';
   }
-  if (await sendOne(visitId)) return 'sent';
-  await pool.query(
-    'UPDATE bookings SET return_reminded_at = NULL, return_reminded_via = NULL WHERE id = $1',
-    [visitId]
-  );
+  if (await sendOne(visitId, settings.messages)) return 'sent';
+  await unmark(visitId);
   // A client who blocked the bot has just lost their chat (see sendOne).
-  const { rows: still } = await pool.query(
-    `SELECT chat_id FROM (${DUE_CLIENTS}) d WHERE d.visit_id = $2`,
-    [settings.returnAfterDays, visitId]
-  );
-  return still[0]?.chat_id ? 'failed' : 'no_telegram';
+  return (await stillDue())?.chat_id ? 'failed' : 'no_telegram';
 }
 
 // Exported for scripted checks; startReturnReminders is what runs it.
@@ -262,13 +328,8 @@ export async function sendReturnReminders() {
   if (!settings.telegramOn) return;
 
   for (const id of await claimDue(settings.returnAfterDays)) {
-    if (!(await sendOne(id))) {
-      // Not sent: handed back, to be tried again or listed for Mariam.
-      await pool.query(
-        'UPDATE bookings SET return_reminded_at = NULL, return_reminded_via = NULL WHERE id = $1',
-        [id]
-      );
-    }
+    // Not sent: handed back, to be tried again or listed for Mariam.
+    if (!(await sendOne(id, settings.messages))) await unmark(id);
   }
 }
 

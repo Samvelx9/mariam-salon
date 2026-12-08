@@ -29,6 +29,7 @@ import {
   getReturnSettings,
   listDueClients,
   markContacted,
+  readMessages,
   remindNow,
 } from '../services/returnReminders.js';
 
@@ -830,6 +831,14 @@ adminRouter.patch(
       if (typeof req.body.telegramOn !== 'boolean') return res.status(400).json({ error: 'invalid_telegram_on' });
       values.push(req.body.telegramOn);
       sets.push(`return_telegram_on = $${values.length}`);
+    }
+    // The texts as a whole: { visited: { ru, hy, en }, never: { … } }. A text
+    // left blank or equal to the default goes back to the default.
+    if (req.body?.messages !== undefined) {
+      const parsed = readMessages(req.body.messages);
+      if (parsed.error) return res.status(400).json({ error: parsed.error });
+      values.push(JSON.stringify(parsed.value));
+      sets.push(`return_messages = $${values.length}::jsonb`);
     }
     if (sets.length > 0) {
       await pool.query(`UPDATE salon_profile SET ${sets.join(', ')} WHERE id = 1`, values);
