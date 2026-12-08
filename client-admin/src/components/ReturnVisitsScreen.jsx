@@ -170,6 +170,8 @@ export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient 
 
       {error && <p role="alert" style={{ ...muted, color: 'var(--terracotta)' }}>{T.genericError}</p>}
 
+      {data.unmarkedPast.length > 0 && <UnmarkedPast T={T} bookings={data.unmarkedPast} />}
+
       <ClientList
         title={T.comeBackToContact}
         empty={T.comeBackToContactNone}
@@ -470,5 +472,45 @@ function MessageEditor({ T, lang, data, onAuthError, sampleClients }) {
         </div>
       </div>
     </section>
+  );
+}
+
+// Past bookings nobody marked as finished or no-show. Until they are, a
+// client is judged by their last visit that is marked, so the list may call
+// someone overdue who in fact came. Each opens its day on the Bookings
+// screen, where the status is changed.
+function UnmarkedPast({ T, bookings }) {
+  const dayOf = (iso) => {
+    const { dateObj } = splitYerevanDateTime(iso);
+    return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}`;
+  };
+  return (
+    <details
+      className="card"
+      style={{ display: 'flex', flexDirection: 'column', gap: 8, borderLeft: '3px solid var(--status-confirmed)' }}
+    >
+      <summary style={{ cursor: 'pointer', fontSize: 14, fontWeight: 600 }}>
+        ⚠ {T.comeBackUnmarkedTitle(bookings.length)}
+      </summary>
+      <p style={{ margin: '8px 0', fontSize: 12.5, lineHeight: 1.5, color: 'var(--muted)' }}>{T.comeBackUnmarkedHint}</p>
+      <ul style={{ margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {bookings.map((b) => {
+          const day = dayOf(b.start_time);
+          return (
+            <li key={b.id} style={{ listStyle: 'none', display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'baseline', fontSize: 13.5 }}>
+              <span style={{ fontVariantNumeric: 'tabular-nums', minWidth: 84 }}>{shortDate(b.start_time)}</span>
+              <strong style={{ fontWeight: 600 }}>{b.name}</strong>
+              <span style={{ color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>{b.phone}</span>
+              <a
+                href={`#bookings?view=month&month=${day.slice(0, 7)}&day=${day}`}
+                style={{ fontSize: 13, fontWeight: 600, color: 'var(--sage)', textDecoration: 'none' }}
+              >
+                {T.comeBackUnmarkedOpen} →
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }

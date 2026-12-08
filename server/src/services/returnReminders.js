@@ -13,8 +13,10 @@ import { GUEST_LANGS, guestTelegramEnabled, siteUrl } from './guestNotifications
 //   no-show ("never came").
 //
 // They're due back when that booking was at least `return_after_days` ago
-// (salon_profile, set on the admin's "Come back" screen) and nothing has been
-// booked since. Then either:
+// (salon_profile, set on the admin's "Come back" screen) and they have no
+// booking still ahead. A past booking still marked "confirmed" (Mariam never
+// said whether they came) counts for nothing either way; the screen lists
+// those for her to mark. Then either:
 //
 // - they turned on Telegram reminders on some booking, and the bot sends them
 //   one message asking them back (if `return_telegram_on`), or
@@ -132,7 +134,8 @@ const DUE_CLIENTS = `
            b.return_reminded_at, b.return_reminded_via
       FROM bookings b
      WHERE b.status = 'completed'
-        OR NOT EXISTS (SELECT 1 FROM bookings v WHERE v.customer_phone = b.customer_phone AND v.status = 'completed')
+        OR (b.status IN ('cancelled', 'no_show')
+            AND NOT EXISTS (SELECT 1 FROM bookings v WHERE v.customer_phone = b.customer_phone AND v.status = 'completed'))
      ORDER BY b.customer_phone, b.start_time DESC, b.id DESC
   ), chat AS (
     SELECT DISTINCT ON (customer_phone)
@@ -144,14 +147,26 @@ const DUE_CLIENTS = `
   SELECT r.*, c.chat_id, c.guest_lang
     FROM ref r
     LEFT JOIN chat c USING (phone)
-   WHERE (r.came OR r.ref_status IN ('cancelled', 'no_show'))
-     AND r.last_visit <= now() - make_interval(days => $1::int)
+   WHERE r.last_visit <= now() - make_interval(days => $1::int)
      AND NOT EXISTS (
        SELECT 1 FROM bookings b
         WHERE b.customer_phone = r.phone
           AND b.status = 'confirmed'
-          AND (b.start_time > r.last_visit OR b.start_time > now())
+          AND b.end_time > now()
      )`;
+
+// Past bookings still marked "confirmed": Mariam never said whether the client
+// came. They neither count as a visit nor keep a client off the list (only a
+// booking still ahead does), so the screen lists them for her to mark.
+export async function listUnmarkedPast() {
+  const { rows } = await pool.query(
+    `SELECT id, customer_name AS name, customer_phone AS phone, start_time
+       FROM bookings
+      WHERE status = 'confirmed' AND end_time <= now()
+      ORDER BY start_time DESC`
+  );
+  return rows;
+}
 
 // For the admin screen: everyone due back, with what Mariam needs to call or
 // write to them — every name they booked under, their phone, what they had
@@ -186,7 +201,13 @@ export async function listDueClients() {
   const { rows: tg } = await pool.query(
     'SELECT COUNT(DISTINCT customer_phone)::int AS n FROM bookings WHERE guest_chat_id IS NOT NULL'
   );
-  return { ...settings, telegramAvailable: guestTelegramEnabled(), telegramClients: tg[0].n, clients: rows };
+  return {
+    ...settings,
+    telegramAvailable: guestTelegramEnabled(),
+    telegramClients: tg[0].n,
+    clients: rows,
+    unmarkedPast: await listUnmarkedPast(),
+  };
 }
 
 // Mariam reached a client herself (or takes that back). Only a client's
