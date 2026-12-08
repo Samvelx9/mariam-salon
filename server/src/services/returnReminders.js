@@ -83,7 +83,12 @@ export async function listDueClients() {
       ORDER BY d.last_visit DESC`,
     [settings.returnAfterDays]
   );
-  return { ...settings, telegramAvailable: guestTelegramEnabled(), clients: rows };
+  // How many clients the bot could write to at all, so an empty "reminded in
+  // Telegram" section reads as "nobody due yet", not as broken.
+  const { rows: tg } = await pool.query(
+    'SELECT COUNT(DISTINCT customer_phone)::int AS n FROM bookings WHERE guest_chat_id IS NOT NULL'
+  );
+  return { ...settings, telegramAvailable: guestTelegramEnabled(), telegramClients: tg[0].n, clients: rows };
 }
 
 // Mariam reached a client herself (or takes that back). Only a client's last
@@ -204,6 +209,8 @@ async function sendOne(visitId) {
     chat_id: visit.chat_id,
     text: lines.join('\n\n'),
     disable_web_page_preview: true,
+    // Sent by Mariam's button late in the evening: it arrives without a sound.
+    ...(isSendingHours() ? {} : { disable_notification: true }),
     reply_markup: { inline_keyboard: [[{ text: T.bookBtn, url: site }]] },
   });
   if (!ok && status === 403) {
@@ -211,6 +218,41 @@ async function sendOne(visitId) {
     await pool.query('UPDATE bookings SET guest_chat_id = NULL WHERE guest_chat_id = $1', [visit.chat_id]);
   }
   return ok;
+}
+
+// Mariam's "Remind in Telegram" button on one client: sent straight away,
+// whatever the time, the two-week window or the automatic setting. Only a
+// client's last visit that nobody has asked back about yet. Returns 'sent',
+// 'not_due' (already asked, or not that client's due visit), 'no_telegram' or
+// 'failed'.
+export async function remindNow(visitId) {
+  if (!guestTelegramEnabled()) return 'no_telegram';
+  const settings = await getReturnSettings();
+  const { rows } = await pool.query(
+    `UPDATE bookings SET return_reminded_at = now(), return_reminded_via = 'telegram'
+      WHERE id = $2 AND return_reminded_at IS NULL
+        AND id IN (SELECT visit_id FROM (${DUE_CLIENTS}) d WHERE d.chat_id IS NOT NULL)
+      RETURNING id`,
+    [settings.returnAfterDays, visitId]
+  );
+  if (!rows[0]) {
+    const { rows: due } = await pool.query(
+      `SELECT chat_id FROM (${DUE_CLIENTS}) d WHERE d.visit_id = $2 AND d.return_reminded_at IS NULL`,
+      [settings.returnAfterDays, visitId]
+    );
+    return due[0] ? 'no_telegram' : 'not_due';
+  }
+  if (await sendOne(visitId)) return 'sent';
+  await pool.query(
+    'UPDATE bookings SET return_reminded_at = NULL, return_reminded_via = NULL WHERE id = $1',
+    [visitId]
+  );
+  // A client who blocked the bot has just lost their chat (see sendOne).
+  const { rows: still } = await pool.query(
+    `SELECT chat_id FROM (${DUE_CLIENTS}) d WHERE d.visit_id = $2`,
+    [settings.returnAfterDays, visitId]
+  );
+  return still[0]?.chat_id ? 'failed' : 'no_telegram';
 }
 
 // Exported for scripted checks; startReturnReminders is what runs it.

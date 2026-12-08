@@ -101,6 +101,7 @@ export const api = {
   getReturnVisits: () => request('/admin/return-visits'),
   updateReturnSettings: (fields) =>
     request('/admin/return-visits/settings', { method: 'PATCH', body: JSON.stringify(fields) }),
+  remindNow: (visitId) => request(`/admin/return-visits/${visitId}/remind`, { method: 'POST' }),
   setContacted: (visitId, contacted) =>
     request(`/admin/return-visits/${visitId}/contacted`, { method: 'PUT', body: JSON.stringify({ contacted }) }),
   // Mariam's own booking — no cutoff or opening-hours check, see the endpoint.

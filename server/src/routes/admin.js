@@ -24,7 +24,13 @@ import {
 import { notifyGuest } from '../services/guestNotifications.js';
 import { RECENT_BOOKINGS_SQL } from '../lib/popularity.js';
 import { BOOKING_WINDOW_CHOICES, MIN_NOTICE_CHOICES, getBookingRules } from '../services/availability.js';
-import { RETURN_AFTER_CHOICES, getReturnSettings, listDueClients, markContacted } from '../services/returnReminders.js';
+import {
+  RETURN_AFTER_CHOICES,
+  getReturnSettings,
+  listDueClients,
+  markContacted,
+  remindNow,
+} from '../services/returnReminders.js';
 
 export const adminRouter = Router();
 
@@ -845,6 +851,19 @@ adminRouter.put(
       return res.status(409).json({ error: 'not_changed' });
     }
     res.json({ ok: true });
+  })
+);
+
+// Mariam's "Remind in Telegram" on one client: the bot sends them the
+// come-back message now. :visitId is the client's last visit.
+adminRouter.post(
+  '/return-visits/:visitId/remind',
+  asyncHandler(async (req, res) => {
+    const visitId = Number(req.params.visitId);
+    if (!Number.isInteger(visitId)) return res.status(400).json({ error: 'invalid_request' });
+    const result = await remindNow(visitId);
+    if (result === 'sent') return res.json({ ok: true });
+    res.status(result === 'failed' ? 502 : 409).json({ error: result });
   })
 );
 

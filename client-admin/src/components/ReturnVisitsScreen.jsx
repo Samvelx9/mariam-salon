@@ -39,6 +39,8 @@ export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient 
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [busyId, setBusyId] = useState(null);
+  // What happened to the last "Remind in Telegram": { visitId, ok, code }.
+  const [flash, setFlash] = useState(null);
 
   const load = () =>
     api
@@ -83,6 +85,30 @@ export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient 
       setBusyId(null);
     }
   }
+
+  async function remindNow(client) {
+    setBusyId(client.visit_id);
+    setFlash(null);
+    try {
+      await api.remindNow(client.visit_id);
+      setFlash({ visitId: client.visit_id, ok: true });
+    } catch (err) {
+      if (onAuthError(err)) return;
+      setFlash({ visitId: client.visit_id, ok: false, code: err.code });
+    } finally {
+      await load();
+      setBusyId(null);
+    }
+  }
+
+  const flashText = (f) =>
+    f.ok
+      ? T.comeBackRemindSent
+      : f.code === 'no_telegram'
+        ? T.comeBackRemindNoTelegram
+        : f.code === 'not_due'
+          ? T.comeBackRemindNotDue
+          : T.comeBackRemindFailed;
 
   const muted = { margin: 0, fontSize: 13, color: 'var(--muted)' };
 
@@ -148,10 +174,24 @@ export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient 
         T={T}
         lang={lang}
         action={(c) => (
-          <button className="btn-primary" style={{ padding: '6px 14px', whiteSpace: 'nowrap' }} disabled={busyId === c.visit_id} onClick={() => setContacted(c, true)}>
-            {T.comeBackMarkContacted}
-          </button>
+          <>
+            {c.telegram && data.telegramAvailable && (
+              <button className="btn-primary" style={{ padding: '6px 14px', whiteSpace: 'nowrap' }} disabled={busyId === c.visit_id} onClick={() => remindNow(c)}>
+                {T.comeBackRemindNow}
+              </button>
+            )}
+            <button
+              className={c.telegram && data.telegramAvailable ? 'btn-outline' : 'btn-primary'}
+              style={{ padding: '6px 14px', whiteSpace: 'nowrap' }}
+              disabled={busyId === c.visit_id}
+              onClick={() => setContacted(c, true)}
+            >
+              {T.comeBackMarkContacted}
+            </button>
+          </>
         )}
+        flash={flash}
+        flashText={flashText}
         onBookClient={onBookClient}
       />
 
@@ -171,21 +211,27 @@ export default function ReturnVisitsScreen({ T, lang, onAuthError, onBookClient 
         />
       )}
 
-      {viaTelegram.length > 0 && (
-        <ClientList
-          title={T.comeBackRemindedTelegram}
-          clients={viaTelegram}
-          T={T}
-          lang={lang}
-          note={(c) => T.comeBackRemindedOn(shortDate(c.reminded_at))}
-          onBookClient={onBookClient}
-        />
-      )}
+      {/* Always shown, so "nobody yet" reads as nobody yet, not as missing. */}
+      <ClientList
+        title={T.comeBackRemindedTelegram}
+        empty={
+          data.telegramAvailable
+            ? T.comeBackRemindedNone(data.telegramClients, data.returnAfterDays)
+            : T.comeBackTelegramUnavailable
+        }
+        clients={viaTelegram}
+        T={T}
+        lang={lang}
+        note={(c) => T.comeBackRemindedOn(shortDate(c.reminded_at))}
+        flash={flash}
+        flashText={flashText}
+        onBookClient={onBookClient}
+      />
     </div>
   );
 }
 
-function ClientList({ title, empty, clients, T, lang, action, note, onBookClient }) {
+function ClientList({ title, empty, clients, T, lang, action, note, flash, flashText, onBookClient }) {
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <h3 style={{ fontSize: 16, fontWeight: 600 }}>
@@ -196,7 +242,16 @@ function ClientList({ title, empty, clients, T, lang, action, note, onBookClient
       ) : (
         <ul style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: 0, padding: 0 }}>
           {clients.map((c) => (
-            <ClientCard key={c.phone} c={c} T={T} lang={lang} action={action} note={note} onBookClient={onBookClient} />
+            <ClientCard
+              key={c.phone}
+              c={c}
+              T={T}
+              lang={lang}
+              action={action}
+              note={note}
+              message={flash?.visitId === c.visit_id ? { ok: flash.ok, text: flashText(flash) } : null}
+              onBookClient={onBookClient}
+            />
           ))}
         </ul>
       )}
@@ -204,7 +259,7 @@ function ClientList({ title, empty, clients, T, lang, action, note, onBookClient
   );
 }
 
-function ClientCard({ c, T, lang, action, note, onBookClient }) {
+function ClientCard({ c, T, lang, action, note, message, onBookClient }) {
   const others = c.names.filter((n) => n !== c.name);
   const intl = internationalDigits(c.phone);
   const small = { fontSize: 12.5, color: 'var(--muted)' };
@@ -234,6 +289,11 @@ function ClientCard({ c, T, lang, action, note, onBookClient }) {
         <span style={small}>{T.comeBackVisits(c.visits)}</span>
         {note && <span style={small}>{note(c)}</span>}
         {!c.reminded_at && c.telegram && <span style={small}>{T.comeBackTelegramNote}</span>}
+        {message && (
+          <span role="status" style={{ fontSize: 13, fontWeight: 600, color: message.ok ? 'var(--sage)' : 'var(--terracotta)' }}>
+            {message.text}
+          </span>
+        )}
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         {action?.(c)}
