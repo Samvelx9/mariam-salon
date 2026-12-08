@@ -645,7 +645,12 @@ function MonthGrid({ T, lang, year, month, byDate, selectedDate, onPickDay }) {
         {cells.map((day, i) => {
           if (day === null) return <span key={`pad-${i}`} />;
           const dateStr = `${year}-${pad(month)}-${pad(day)}`;
-          const count = (byDate.get(dateStr) || []).length;
+          // Cancelled bookings aren't counted. Finished ones get their own green
+          // circle; the rest (confirmed, no-show) keep the terracotta one.
+          const dayBookings = (byDate.get(dateStr) || []).filter((b) => b.status !== 'cancelled');
+          const done = dayBookings.filter((b) => b.status === 'completed').length;
+          const open = dayBookings.length - done;
+          const count = dayBookings.length;
           const isSelected = dateStr === selectedDate;
           const isToday = dateStr === today;
           return (
@@ -670,18 +675,9 @@ function MonthGrid({ T, lang, year, month, byDate, selectedDate, onPickDay }) {
             >
               <span style={{ fontSize: 13.5, fontWeight: isSelected || isToday ? 700 : 500 }}>{day}</span>
               {count > 0 && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    color: 'var(--white)',
-                    background: 'var(--terracotta)',
-                    borderRadius: 999,
-                    padding: '1px 6px',
-                    lineHeight: 1.5,
-                  }}
-                >
-                  {count}
+                <span style={{ display: 'flex', gap: 3 }}>
+                  {open > 0 && <CountBadge n={open} color="var(--terracotta)" />}
+                  {done > 0 && <CountBadge n={done} color="var(--status-done)" />}
                 </span>
               )}
             </button>
@@ -689,6 +685,24 @@ function MonthGrid({ T, lang, year, month, byDate, selectedDate, onPickDay }) {
         })}
       </div>
     </div>
+  );
+}
+
+function CountBadge({ n, color }) {
+  return (
+    <span
+      style={{
+        fontSize: 11,
+        fontWeight: 700,
+        color: 'var(--white)',
+        background: color,
+        borderRadius: 999,
+        padding: '1px 6px',
+        lineHeight: 1.5,
+      }}
+    >
+      {n}
+    </span>
   );
 }
 
