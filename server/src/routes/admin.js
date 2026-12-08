@@ -5,6 +5,7 @@ import { pool } from '../db.js';
 import { asyncHandler } from '../lib/asyncHandler.js';
 import { requireAdminAuth } from '../middleware/auth.js';
 import { cleanString, isValidDate, isValidTime } from '../lib/validate.js';
+import { phoneKey } from '../lib/phone.js';
 import { todayDateStr, addDaysToDateStr, localToUtc, splitLocalDateTime } from '../lib/time.js';
 import {
   bookingsQuery,
@@ -760,14 +761,14 @@ adminRouter.get(
     const digits = q.replace(/\D/g, '');
     const { rows } = await pool.query(
       `SELECT phone, name, allergies, visits FROM (
-         SELECT b.customer_phone AS phone,
+         SELECT (array_agg(b.customer_phone ORDER BY b.start_time DESC, b.id DESC))[1] AS phone,
                 (array_agg(b.customer_name ORDER BY b.start_time DESC, b.id DESC))[1] AS name,
                 (array_agg(b.allergies ORDER BY b.start_time DESC, b.id DESC)
                    FILTER (WHERE b.allergies IS NOT NULL))[1] AS allergies,
                 COUNT(*) FILTER (WHERE b.status = 'completed')::int AS visits,
                 MAX(b.start_time) AS latest
          FROM bookings b
-         GROUP BY b.customer_phone
+         GROUP BY ${phoneKey('b.customer_phone')}
        ) c
        WHERE c.name ILIKE $1
           OR ($2 <> '' AND regexp_replace(c.phone, '\\D', '', 'g') LIKE '%' || $2 || '%')
@@ -887,7 +888,9 @@ adminRouter.get(
   asyncHandler(async (req, res) => {
     const { rows } = await pool.query(
       `WITH clients AS (
-         SELECT customer_phone AS phone,
+         SELECT ${phoneKey('customer_phone')} AS phone_key,
+                -- Shown as written on their latest booking.
+                (array_agg(customer_phone ORDER BY start_time DESC, id DESC))[1] AS phone,
                 (array_agg(customer_name ORDER BY start_time DESC, id DESC))[1] AS name,
                 array_agg(DISTINCT customer_name) AS names,
                 (array_agg(allergies ORDER BY start_time DESC, id DESC) FILTER (WHERE allergies IS NOT NULL))[1] AS allergies,
@@ -904,7 +907,7 @@ adminRouter.get(
                 bool_or(guest_chat_id IS NOT NULL) AS telegram,
                 MAX(start_time) AS latest
          FROM bookings
-         GROUP BY customer_phone
+         GROUP BY 1
        )
        SELECT c.*, COALESCE(z.zones, '[]'::json) AS zones
        FROM clients c
@@ -913,13 +916,13 @@ adminRouter.get(
                                            'name_hy', s.name_hy, 'count', t.n) ORDER BY t.n DESC, t.service_id) AS zones
          FROM (SELECT i.service_id, COUNT(*)::int AS n
                FROM bookings b JOIN booking_items i ON i.booking_id = b.id
-               WHERE b.customer_phone = c.phone AND b.status <> 'cancelled'
+               WHERE ${phoneKey('b.customer_phone')} = c.phone_key AND b.status <> 'cancelled'
                GROUP BY i.service_id ORDER BY n DESC, i.service_id LIMIT 3) t
          JOIN services s ON s.id = t.service_id
        ) z ON true
        ORDER BY c.latest DESC`
     );
-    res.json(rows.map(({ latest, ...row }) => ({ ...row, spent: Number(row.spent) })));
+    res.json(rows.map(({ latest, phone_key, ...row }) => ({ ...row, spent: Number(row.spent) })));
   })
 );
 

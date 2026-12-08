@@ -1,5 +1,6 @@
 import { pool } from '../db.js';
 import { nowInYerevan } from '../lib/time.js';
+import { phoneKey } from '../lib/phone.js';
 import { callTelegramDetailed } from './telegram.js';
 import { GUEST_LANGS, guestTelegramEnabled, siteUrl } from './guestNotifications.js';
 
@@ -121,21 +122,6 @@ export function readMessages(input) {
     }
   }
   return { value: out };
-}
-
-// The same phone is written many ways: Mariam types "77610321", a guest
-// "077 610321" or "+374 77 610321", and some carry invisible direction marks
-// pasted from a contact card. This SQL expression reduces any of them to one
-// key, international digits only, so one client is one client here.
-// Armenian numbers without the country code (8 digits, or 9 with a leading 0)
-// get 374 in front; a leading 00 is dropped.
-function phoneKey(column) {
-  const d = `regexp_replace(${column}, '[^0-9]', '', 'g')`;
-  return `(CASE
-    WHEN ${d} LIKE '00%' THEN substr(${d}, 3)
-    WHEN length(${d}) = 9 AND ${d} LIKE '0%' THEN '374' || substr(${d}, 2)
-    WHEN length(${d}) = 8 THEN '374' || ${d}
-    ELSE ${d} END)`;
 }
 
 // Every client due back, one row per client: their reference booking (and

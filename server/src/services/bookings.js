@@ -1,5 +1,6 @@
 import { pool } from '../db.js';
 import { bookingShape, isValidDuration } from '../lib/booking.js';
+import { phoneKey } from '../lib/phone.js';
 
 // A booking's zones come back nested, so every screen that lists bookings can
 // show what the visit actually covers without a second round trip. The lateral
@@ -49,7 +50,8 @@ export async function getBookingWithItems(id, { extraFields = '' } = {}) {
 // warns Mariam, and the booking form can offer it.
 export const ADMIN_FIELDS = `b.allergies,
        (SELECT p.allergies FROM bookings p
-         WHERE p.customer_phone = b.customer_phone AND p.allergies IS NOT NULL AND p.id <> b.id
+         WHERE ${phoneKey('p.customer_phone')} = ${phoneKey('b.customer_phone')}
+           AND p.allergies IS NOT NULL AND p.id <> b.id
          ORDER BY p.start_time DESC, p.id DESC LIMIT 1) AS known_allergies`;
 
 // The guest-notification columns ride along only here, never in the lists the
